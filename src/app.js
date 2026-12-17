@@ -19,14 +19,17 @@ import { parseMathText, plainMathText } from "./core/text-format.js";
 import { evaluateExpression, supportedFunctions, validateIdentifier } from "./core/expression.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const AUTOSAVE_KEY = "sketchpad-next.autosave.v1";
+// Linked projects have a tab-local draft. Never restore or replace the regular
+// workspace's file handle, even on reload or when the user saves a linked copy.
+const linkedTicket = /^#spn:([0-9a-f]{32})$/.exec(window.location.hash)?.[1];
+const AUTOSAVE_KEY = linkedTicket ? "sketchpad-next.linked." + linkedTicket : "sketchpad-next.autosave.v1";
 const CUSTOM_TOOLS_KEY = "sketchpad-next.custom-tools.v1";
 const FILE_HANDLE_DB = "sketchpad-next.files.v1";
 const FILE_HANDLE_STORE = "handles";
 const CURRENT_PROJECT_HANDLE_KEY = "current-project";
 
 function openFileHandleDatabase() {
-  if (!("indexedDB" in window)) return Promise.resolve(null);
+  if (linkedTicket || !("indexedDB" in window)) return Promise.resolve(null);
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(FILE_HANDLE_DB, 1);
     request.onupgradeneeded = () => {
@@ -238,7 +241,7 @@ function saveCustomTools() {
 
 function loadAutosaveProject() {
   try {
-    const saved = localStorage.getItem(AUTOSAVE_KEY);
+    const saved = (linkedTicket ? sessionStorage : localStorage).getItem(AUTOSAVE_KEY);
     if (!saved) {
       const document = new GeometryDocument();
       return { activePageIndex: 0, pages: [{ name: "页面 1", document: document.toJSON() }] };
@@ -267,11 +270,11 @@ function saveSettings() {
 function autosave() {
   projectPages[activePageIndex].document = documentModel.toJSON();
   try {
-    localStorage.setItem(AUTOSAVE_KEY, JSON.stringify({
+    (linkedTicket ? sessionStorage : localStorage).setItem(AUTOSAVE_KEY, JSON.stringify({
       projectVersion: 1, activePageIndex, pages: projectPages,
     }));
-    elements.saveState.textContent = "已自动保存";
-    elements.saveState.title = "画板内容已自动保存到本浏览器";
+    elements.saveState.textContent = linkedTicket ? "仅本页暂存" : "已自动保存";
+    elements.saveState.title = linkedTicket ? "关闭标签页前，请另存为 .spn 文件" : "画板内容已自动保存到本浏览器";
     elements.saveState.classList.remove("error");
     return true;
   } catch (error) {
@@ -3970,6 +3973,68 @@ async function openProjectFile(file, handle = null) {
   showToast(currentProjectHandle ? `已打开：${file.name}` : "画板已打开；首次保存时请选择 .spn 文件位置");
 }
 
+// Use the drawn bounds (including labels) so tall figures fit on small screens.
+function fitLinkedProject() {
+  const rect = elements.geometryCanvas.getBoundingClientRect();
+  const box = elements.objectLayer.getBBox();
+  if (!(rect.width && rect.height && box.width + box.height > 0)) return;
+  const scale = Math.max((box.width + 50) / rect.width, (box.height + 50) / rect.height);
+  const width = rect.width * scale;
+  const height = rect.height * scale;
+  view = { x: box.x + (box.width - width) / 2, y: box.y + (box.height - height) / 2, width, height };
+  render();
+}
+
+function receiveLinkedProject(ticket) {
+  const sender = window.opener;
+  if (!sender) {
+    if (documentModel.objects.length) {
+      elements.saveState.textContent = "仅本页暂存";
+      requestAnimationFrame(fitLinkedProject);
+    } else {
+      reportFileResult("请从原页面重新打开画板", true);
+    }
+    return;
+  }
+
+  const channel = new MessageChannel();
+  const port = channel.port1;
+  elements.saveState.textContent = "正在打开工程…";
+  appShell.inert = true;
+  const finish = (ok) => {
+    clearTimeout(deadline);
+    appShell.inert = false;
+    port.postMessage({ ok });
+    port.close();
+    if (!ok) reportFileResult("未能读取工程，请返回原页面重新打开", true);
+  };
+  const deadline = setTimeout(() => finish(false), 60000);
+  port.onmessageerror = () => finish(false);
+  port.onmessage = async ({ data }) => {
+    port.onmessage = null;
+    const file = data?.file;
+    if (!(file instanceof File) || !/\.spn$/i.test(file.name) || !file.size || file.size > 8388608) {
+      finish(false);
+      return;
+    }
+    try {
+      await openProjectFile(file);
+      fitLinkedProject();
+      finish(true);
+    } catch {
+      finish(false);
+    }
+  };
+  // A file:// opener has an opaque origin. Only a readiness signal and a
+  // one-shot port go to the opener. No project content or local state is sent.
+  try {
+    sender.postMessage({ type: "sketchpad-next:ready", ticket }, "*", [channel.port2]);
+  } catch {
+    finish(false);
+  }
+  window.opener = null;
+}
+
 async function openProject() {
   if (typeof window.showOpenFilePicker !== "function") {
     elements.fileInput.click();
@@ -4576,3 +4641,4 @@ syncSettingsControls();
 resetView();
 setTool("select");
 render();
+if (linkedTicket) receiveLinkedProject(linkedTicket);

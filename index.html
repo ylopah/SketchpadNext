@@ -529,7 +529,8 @@
         `;
         document.body.appendChild(notice);
       } else {
-        import("./src/ui/shell.js").then(() => import("./src/app.js"));
+        const linked = /^#spn:[0-9a-f]{32}$/.test(location.hash);
+        import("./src/ui/shell.js").then(() => import(linked ? "./src/app.js?spn=1" : "./src/app.js"));
       }
     </script>
   </body>
